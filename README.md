@@ -31,10 +31,7 @@ compatibility.
 - Supports both explicit and implicit 3D Tiles tiling schemes
 - Supports `gltf` and `glb` tile payloads containing compressed Gaussian splats
 - Builds `SplatMesh` instances from SPZ-compressed primitive data
-- Shares one Spark renderer per scene / WebGLRenderer pair
-- Accepts `sparkRendererOptions` to forward a supported subset of Spark renderer settings
-- Re-bases splat rendering around the active camera to reduce large-world
-  precision issues
+- Uses an externally supplied Spark renderer
 - Tracks extra GPU / buffer memory through `calculateBytesUsed`
 - Preserves opacity updates from tile fade transitions
 
@@ -59,6 +56,7 @@ npm install 3d-tiles-rendererjs-3dgs-plugin three 3d-tiles-renderer @sparkjsdev/
 ```ts
 import { Scene, PerspectiveCamera, WebGLRenderer } from 'three';
 import { TilesRenderer } from '3d-tiles-renderer';
+import { SparkRenderer } from '@sparkjsdev/spark';
 import { GaussianSplatPlugin } from '3d-tiles-rendererjs-3dgs-plugin';
 
 const renderer = new WebGLRenderer({ antialias: false });
@@ -69,22 +67,22 @@ const camera = new PerspectiveCamera(
   0.1,
   10000,
 );
+const sparkRenderer = new SparkRenderer({
+  renderer,
+  focalAdjustment: 2,
+});
 
 const tiles = new TilesRenderer('https://example.com/tileset.json');
 tiles.setCamera(camera);
 tiles.setResolutionFromRenderer(camera, renderer);
 tiles.registerPlugin(
   new GaussianSplatPlugin({
-    renderer,
-    scene,
-    sparkRendererOptions: {
-      // Optional: the plugin already defaults this to 2.
-      focalAdjustment: 2,
-    },
+    sparkRenderer,
   }),
 );
 
 scene.add(tiles.group);
+scene.add(sparkRenderer);
 
 function frame() {
   tiles.update();
@@ -173,36 +171,29 @@ in addition to this 3D Tiles camera/session pattern. AR applications still need
 application-level reference-space alignment, anchors, real-world depth, and
 occlusion handling.
 
-## Spark Renderer Options
+## Spark Renderer
 
-`GaussianSplatPlugin` accepts an optional `sparkRendererOptions` object on the
-constructor host:
+`GaussianSplatPlugin` requires an externally created Spark renderer:
 
 ```ts
-new GaussianSplatPlugin({
+import { SparkRenderer } from '@sparkjsdev/spark';
+
+const sparkRenderer = new SparkRenderer({
   renderer,
-  scene,
-  sparkRendererOptions: {
-    focalAdjustment: 2,
-    blurAmount: 0.15,
-    accumExtSplats: false,
-  },
+  focalAdjustment: 2,
+  blurAmount: 0.15,
+  accumExtSplats: false,
+});
+scene.add(sparkRenderer);
+
+new GaussianSplatPlugin({
+  sparkRenderer,
 });
 ```
 
-Supported keys are `encodeLinear`, `maxStdDev`, `minPixelRadius`,
-`maxPixelRadius`, `accumExtSplats`, `minAlpha`, `enable2DGS`,
-`preBlurAmount`, `blurAmount`, `clipXY`, `focalAdjustment`, `sortRadial`,
-`minSortIntervalMs`, `depthTest`, and `depthWrite`.
-
-Unspecified options use Spark defaults, except this plugin keeps
-`focalAdjustment: 2` as its own default.
-
-Because one Spark renderer is shared per `scene` / `WebGLRenderer` pair,
-explicit `sparkRendererOptions` from later `GaussianSplatPlugin` instances are
-merged into that existing shared renderer. Omitted keys do not reset previously
-applied values, and changed explicit values log a warning so shared-state
-updates remain visible.
+Configure Spark renderer options directly on `new SparkRenderer(...)`. The
+plugin marks the supplied renderer dirty when tiles create or dispose splat
+meshes, but it does not own, add, remove, configure, or dispose the renderer.
 
 ## Rendering Note
 
@@ -259,6 +250,10 @@ passes:
 ```ts
 const globeScene = new Scene();
 const splatScene = new Scene();
+const sparkRenderer = new SparkRenderer({
+  renderer,
+  focalAdjustment: 2,
+});
 
 const imageryTiles = new TilesRenderer(
   'https://example.com/imagery/tileset.json',
@@ -279,9 +274,10 @@ const splatTiles = new TilesRenderer('https://example.com/splats/tileset.json');
 splatTiles.setCamera(camera);
 splatTiles.setResolutionFromRenderer(camera, renderer);
 splatTiles.registerPlugin(
-  new GaussianSplatPlugin({ renderer, scene: splatScene }),
+  new GaussianSplatPlugin({ sparkRenderer }),
 );
 splatScene.add(splatTiles.group);
+splatScene.add(sparkRenderer);
 
 renderer.autoClear = false;
 
@@ -323,14 +319,10 @@ Creates a tile parser plugin.
 
 `host` must contain:
 
-- `renderer: WebGLRenderer`
-- `scene: Scene`
-- `sparkRendererOptions?: supported Spark renderer option subset`
+- `sparkRenderer: SparkRenderer`
 
-The same `scene` and `renderer` pair must stay in a strict 1:1:1 relationship
-with the shared Spark renderer manager used by the plugin. If multiple plugin
-instances reuse that pair, they also reuse the same Spark renderer and merge
-their explicit `sparkRendererOptions` into it.
+The caller owns the Spark renderer lifecycle and should add it to the rendered
+scene.
 
 ### `isGaussianSplat(object)`
 

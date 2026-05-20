@@ -7,6 +7,12 @@ Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Removed the internal shared Spark renderer manager and camera-relative Spark
+  renderer. `GaussianSplatPlugin` now requires callers to provide a
+  `SparkRenderer` instance.
+
 ## [0.1.7] - 2026-05-10
 
 ### Changed
