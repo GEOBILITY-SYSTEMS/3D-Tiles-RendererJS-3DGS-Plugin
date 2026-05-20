@@ -22,18 +22,9 @@ const _rebasedLocalMatrix = new Matrix4();
 
 const _displayFrameInverseWorldMatrix = new Matrix4();
 const _relativeRenderCameraMatrix = new Matrix4();
-
-function isXrPresenting(renderer: WebGLRenderer) {
-  return renderer.xr.isPresenting;
-}
-
-function getUpdateSourceCamera(
-  renderer: WebGLRenderer,
-  camera: Camera,
-  xrPresenting = isXrPresenting(renderer),
-) {
-  return xrPresenting ? renderer.xr.getCamera() : camera;
-}
+const _originalCameraWorldMatrix = new Matrix4();
+const _originalCameraWorldInverseMatrix = new Matrix4();
+const _originalCameraMatrix = new Matrix4();
 
 type RebasedCameraRelativeRoot = {
   target: Object3D | null;
@@ -49,14 +40,6 @@ type SparkRendererUpdateInternals = {
   }): Promise<void>;
 };
 
-function ensureCameraClone(cached: Camera | null, source: Camera): Camera {
-  if (!cached || cached.constructor !== source.constructor) {
-    return source.clone();
-  }
-  cached.copy(source, false);
-  return cached;
-}
-
 function isGaussianSplatNode(node: Object3D): node is SplatMesh {
   return node instanceof SplatMesh || isGaussianSplat(node);
 }
@@ -69,8 +52,6 @@ function isCameraRelativeEdit(
 }
 
 export class CameraRelativeSparkRenderer extends SparkRenderer {
-  #updateCamera: Camera | null = null;
-  #renderCamera: Camera | null = null;
   #cameraWorldSnapshot = new Matrix4();
 
   #lastXrHandledFrame = -1;
@@ -99,12 +80,8 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
     scene: Scene,
     camera: Camera,
   ) {
-    const xrPresenting = isXrPresenting(renderer);
-    const updateSourceCamera = getUpdateSourceCamera(
-      renderer,
-      camera,
-      xrPresenting,
-    );
+    const xrPresenting = renderer.xr.isPresenting;
+    const updateSourceCamera = xrPresenting ? renderer.xr.getCamera() : camera;
     if (!xrPresenting) {
       camera.updateMatrixWorld(true);
     }
@@ -117,6 +94,7 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
     const renderFrame = renderer.info.render.frame;
     const shouldHandleFrameState =
       !xrPresenting || this.#lastXrHandledFrame !== renderFrame;
+    let restoreRenderCamera = false;
 
     try {
       if (shouldHandleFrameState) {
@@ -127,7 +105,6 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
         (hasRebased || this.#hadRebasedLastFrame) &&
         shouldHandleFrameState
       ) {
-        const updateCamera = this.#getUpdateCamera(updateSourceCamera);
         const prevDisplay = this.display;
         const prevCurrent = this.current;
 
@@ -135,19 +112,50 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
           updateSourceCamera.matrixWorld,
         );
 
-        void this.#updateSparkIfNeeded({
-          scene,
-          camera: updateCamera,
-        }).catch((error: unknown) => {
-          console.error(
-            'CameraRelativeSparkRenderer: Spark update failed',
-            error,
-          );
-        });
+        _originalCameraWorldMatrix.copy(updateSourceCamera.matrixWorld);
+        _originalCameraWorldInverseMatrix.copy(
+          updateSourceCamera.matrixWorldInverse,
+        );
+        _originalCameraMatrix.copy(updateSourceCamera.matrix);
+        const originalMatrixAutoUpdate = updateSourceCamera.matrixAutoUpdate;
+        const originalMatrixWorldAutoUpdate =
+          updateSourceCamera.matrixWorldAutoUpdate;
+        const originalMatrixWorldNeedsUpdate =
+          updateSourceCamera.matrixWorldNeedsUpdate;
 
-        // Spark receives an identity-rebased camera, so it writes identity
-        // into accumulator.viewToWorld. Overwrite it back to the real world
-        // frame that these camera-local splats actually correspond to.
+        try {
+          updateSourceCamera.matrixAutoUpdate = false;
+          updateSourceCamera.matrixWorldAutoUpdate = false;
+          updateSourceCamera.matrix.copy(_identityMatrix);
+          updateSourceCamera.matrixWorld.copy(_identityMatrix);
+          updateSourceCamera.matrixWorldInverse.copy(_identityMatrix);
+          updateSourceCamera.matrixWorldNeedsUpdate = false;
+
+          void (this as unknown as SparkRendererUpdateInternals).updateInternal({
+            scene,
+            camera: updateSourceCamera,
+            autoUpdate: true,
+          }).catch((error: unknown) => {
+            console.error(
+              'CameraRelativeSparkRenderer: Spark update failed',
+              error,
+            );
+          });
+        } finally {
+          updateSourceCamera.matrixAutoUpdate = originalMatrixAutoUpdate;
+          updateSourceCamera.matrixWorldAutoUpdate =
+            originalMatrixWorldAutoUpdate;
+          updateSourceCamera.matrix.copy(_originalCameraMatrix);
+          updateSourceCamera.matrixWorld.copy(_originalCameraWorldMatrix);
+          updateSourceCamera.matrixWorldInverse.copy(
+            _originalCameraWorldInverseMatrix,
+          );
+          updateSourceCamera.matrixWorldNeedsUpdate =
+            originalMatrixWorldNeedsUpdate;
+        }
+
+        // Keep Spark's stored view frame tied to the camera-local splats'
+        // original world frame, even if later matrix updates touch the camera.
         if (this.current !== prevCurrent) {
           this.current.viewToWorld.copy(cameraWorldSnapshot);
         }
@@ -161,91 +169,43 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
         this.#hadRebasedLastFrame = hasRebased;
       }
 
-      // Build a relative camera from the display's world frame
-      // instead of always passing the identity-rebased camera.
-      const renderCamera = hasRebased ? this.#getRenderCamera(camera) : camera;
-      super.onBeforeRender(renderer, scene, renderCamera);
+      if (hasRebased) {
+        _originalCameraWorldMatrix.copy(camera.matrixWorld);
+        _originalCameraWorldInverseMatrix.copy(camera.matrixWorldInverse);
+        _displayFrameInverseWorldMatrix.copy(this.display.viewToWorld).invert();
+
+        _relativeRenderCameraMatrix
+          .copy(_displayFrameInverseWorldMatrix)
+          .multiply(camera.matrixWorld);
+
+        camera.matrixWorld.copy(_relativeRenderCameraMatrix);
+        camera.matrixWorldInverse
+          .copy(_originalCameraWorldInverseMatrix)
+          .multiply(this.display.viewToWorld);
+        restoreRenderCamera = true;
+      }
+
+      super.onBeforeRender(renderer, scene, camera);
     } finally {
+      if (restoreRenderCamera) {
+        camera.matrixWorld.copy(_originalCameraWorldMatrix);
+        camera.matrixWorldInverse.copy(_originalCameraWorldInverseMatrix);
+      }
       this.#restoreCameraRelativeRoots();
     }
-  }
-
-  #updateSparkIfNeeded({
-    scene,
-    camera,
-  }: {
-    scene: Scene;
-    camera: Camera;
-  }) {
-    // Reuse Spark's auto-update skip logic while keeping our identity camera.
-    return (this as unknown as SparkRendererUpdateInternals).updateInternal({
-      scene,
-      camera,
-      autoUpdate: true,
-    });
-  }
-
-  /**
-   * Identity camera for the update pass - makes Spark treat
-   * the camera's own frame as the reference frame.
-   */
-  #getUpdateCamera(camera: Camera) {
-    this.#updateCamera = ensureCameraClone(this.#updateCamera, camera);
-    const updateCamera = this.#updateCamera;
-    updateCamera.position.set(0, 0, 0);
-    updateCamera.quaternion.identity();
-    updateCamera.scale.set(1, 1, 1);
-    updateCamera.matrixAutoUpdate = false;
-    updateCamera.matrix.copy(_identityMatrix);
-    updateCamera.matrixWorld.copy(_identityMatrix);
-    updateCamera.matrixWorldInverse.copy(_identityMatrix);
-    updateCamera.matrixWorldNeedsUpdate = false;
-    return updateCamera;
-  }
-
-  /**
-   * Render-pass camera:
-   *   relative = inverse(displayFrameWorld) * currentCameraWorld
-   */
-  #getRenderCamera(camera: Camera) {
-    this.#renderCamera = ensureCameraClone(this.#renderCamera, camera);
-    const renderCamera = this.#renderCamera;
-
-    _displayFrameInverseWorldMatrix.copy(this.display.viewToWorld).invert();
-
-    _relativeRenderCameraMatrix
-      .copy(_displayFrameInverseWorldMatrix)
-      .multiply(camera.matrixWorld);
-
-    renderCamera.matrixAutoUpdate = false;
-    renderCamera.matrix.copy(_relativeRenderCameraMatrix);
-    renderCamera.matrix.decompose(
-      renderCamera.position,
-      renderCamera.quaternion,
-      renderCamera.scale,
-    );
-    renderCamera.matrixWorld.copy(_relativeRenderCameraMatrix);
-    // inverse(A * B) = inverse(B) * inverse(A)
-    // = camera.matrixWorldInverse * display.viewToWorld
-    renderCamera.matrixWorldInverse
-      .copy(camera.matrixWorldInverse)
-      .multiply(this.display.viewToWorld);
-    renderCamera.matrixWorldNeedsUpdate = false;
-    return renderCamera;
   }
 
   #rebaseCameraRelativeRoots(scene: Scene, camera: Camera): number {
     this.#rebasedRootsCount = 0;
     _cameraInverseWorldMatrix.copy(camera.matrixWorld).invert();
 
-    this.#visitVisibleCameraRelativeRoots(scene, scene, false, false);
+    this.#visitVisibleCameraRelativeRoots(scene, false, false);
 
     return this.#rebasedRootsCount;
   }
 
   #visitVisibleCameraRelativeRoots(
     node: Object3D,
-    scene: Scene,
     hasGaussianSplatAncestor: boolean,
     hasCameraRelativeAncestor: boolean,
   ) {
@@ -272,7 +232,6 @@ export class CameraRelativeSparkRenderer extends SparkRenderer {
     for (let i = 0, l = children.length; i < l; i++) {
       this.#visitVisibleCameraRelativeRoots(
         children[i],
-        scene,
         nextHasGaussianSplatAncestor,
         nextHasCameraRelativeAncestor,
       );
