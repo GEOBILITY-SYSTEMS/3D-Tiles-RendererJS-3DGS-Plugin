@@ -14,6 +14,7 @@ import {
   UnloadTilesPlugin,
   XYZTilesPlugin,
 } from '3d-tiles-renderer/plugins';
+import { SparkRenderer } from '@sparkjsdev/spark';
 import { GaussianSplatPlugin } from '3d-tiles-rendererjs-3dgs-plugin';
 import { CameraController } from './cameraController';
 
@@ -81,6 +82,11 @@ export function runExample({ tilesets, initial = 0 }) {
     forceOpaqueScene(modelScene);
   });
   scene.add(imageryTiles.group);
+  const sparkRenderer = new SparkRenderer({
+    renderer,
+    focalAdjustment: 2,
+  });
+  scene.add(sparkRenderer);
 
   const controls = new CameraController(renderer, scene, camera);
   controls.setEllipsoid(imageryTiles.ellipsoid);
@@ -134,7 +140,7 @@ export function runExample({ tilesets, initial = 0 }) {
     next.registerPlugin(new TilesFadePlugin());
     next.registerPlugin(new TileCompressionPlugin());
     next.registerPlugin(new UnloadTilesPlugin());
-    next.registerPlugin(new GaussianSplatPlugin({ renderer, scene }));
+    next.registerPlugin(new GaussianSplatPlugin({ sparkRenderer }));
     next.setCamera(camera);
     next.setResolutionFromRenderer(camera, renderer);
 

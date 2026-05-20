@@ -1,5 +1,5 @@
-import { SplatMesh, type SparkRendererOptions } from '@sparkjsdev/spark';
-import { Group, Matrix4, Object3D, WebGLRenderer, type Scene } from 'three';
+import { SplatMesh, type SparkRenderer } from '@sparkjsdev/spark';
+import { Group, Matrix4, Object3D } from 'three';
 import type { Tile, TilesRenderer } from '3d-tiles-renderer';
 import {
   buildGaussianPrimitiveSources,
@@ -12,10 +12,6 @@ import {
   resolveGltfBuffers,
   type GaussianSplatPrimitiveDescriptor,
 } from './GaussianSplatLoader';
-import {
-  type SharedSparkRendererManager,
-  getSharedSparkRendererManager,
-} from './SharedSparkRendererManager';
 
 type TileWithEngineData = Tile & {
   engineData: Record<string, any>;
@@ -36,36 +32,8 @@ type TilesRendererWithHooks = TilesRenderer & {
   ): T | null;
 };
 
-export const SPARK_RENDERER_OPTION_KEYS = [
-  'encodeLinear',
-  'maxStdDev',
-  'minPixelRadius',
-  'maxPixelRadius',
-  'accumExtSplats',
-  'minAlpha',
-  'enable2DGS',
-  'preBlurAmount',
-  'blurAmount',
-  'clipXY',
-  'focalAdjustment',
-  'sortRadial',
-  'minSortIntervalMs',
-  'depthTest',
-  'depthWrite',
-] as const;
-
-export type SupportedSparkRendererOptionKey =
-  (typeof SPARK_RENDERER_OPTION_KEYS)[number];
-
-export type SupportedSparkRendererOptions = Pick<
-  SparkRendererOptions,
-  SupportedSparkRendererOptionKey
->;
-
 export type GaussianSplatPluginHost = {
-  renderer: WebGLRenderer;
-  scene: Scene;
-  sparkRendererOptions?: SupportedSparkRendererOptions;
+  sparkRenderer: SparkRenderer;
 };
 
 type GaussianSplatSceneGroup = Group & {
@@ -337,16 +305,19 @@ export class GaussianSplatPlugin {
   priority = 1;
   tiles: TilesRenderer | null = null;
   #host: GaussianSplatPluginHost;
-  #sparkManager: SharedSparkRendererManager | null = null;
 
   constructor(host: GaussianSplatPluginHost) {
+    if (!host.sparkRenderer) {
+      throw new Error(
+        'GaussianSplatPlugin: host.sparkRenderer is required.',
+      );
+    }
+
     this.#host = host;
   }
 
   init(tiles: TilesRenderer) {
     this.tiles = tiles;
-    this.#sparkManager = getSharedSparkRendererManager(this.#host);
-    this.#sparkManager.retain(tiles);
   }
 
   dispose() {
@@ -361,11 +332,7 @@ export class GaussianSplatPlugin {
       }
     });
 
-    if (this.#sparkManager) {
-      this.#sparkManager.release(tiles);
-      this.#sparkManager = null;
-    }
-
+    this.#host.sparkRenderer.setDirty();
     this.tiles = null;
   }
 
@@ -388,6 +355,7 @@ export class GaussianSplatPlugin {
 
     scene.userData.gaussianSplatMeshes = [];
     scene.userData.gaussianSplatExtraBytes = 0;
+    this.#host.sparkRenderer.setDirty();
   }
 
   #getSplatMeshes(scene: Group) {
@@ -579,6 +547,8 @@ export class GaussianSplatPlugin {
       tile.engineData.geometry = [];
       tile.engineData.materials = [];
       tile.engineData.textures = [];
+
+      this.#host.sparkRenderer.setDirty();
 
       return scene;
     })();
